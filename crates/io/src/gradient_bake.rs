@@ -310,12 +310,39 @@ pub fn bake(stops: Vec<(f32, Color)>, midpoints: &[f32], smoothness: f32, method
 /// midpoints 25 and 50 %, within 0.015 of every 8-bit sample; a flat 60 % renders as 47 %).
 const OPACITY_RESPONSE: f32 = 0.65;
 
+/// Exponent of the Gradient tool's mask colour-level response for Perceptual and Linear (#17547):
+/// same spaces as [`OPACITY_RESPONSE`], fitted so an 8-bit black → white mask stores the measured
+/// rows (midpoint 171 Linear / 77 Perceptual) within ±2 levels.
+const MASK_LEVEL_RESPONSE: f32 = 0.58;
+
+/// Smooth's mask colour-level power (#17547). Opacity on a mask uses 1.75 ([`bake_smooth_mask_opacity`]);
+/// colour levels need 1.715 so black → white stores midpoint 77.
+const MASK_LEVEL_POWER: f32 = 1.715;
+
 /// Dense linear opacity stops reproducing Photoshop's interpolation of a gradient's transparency
 /// (Smoothness, opacity midpoints and the method, see [`OPACITY_RESPONSE`]). Returns the input
 /// unchanged when it already interpolates linearly. Smooth keeps Classic's opacity curve here: it
 /// was measured only in the Gradient tool at 100 % Smoothness ([`bake_smooth_opacity`]).
 pub fn bake_opacity(stops: Vec<(f32, f32)>, midpoints: &[f32], smoothness: f32, method: Method) -> Vec<(f32, f32)> {
     let method = if method == Method::Smooth { Method::Classic } else { method };
+    bake_level_ramp(stops, midpoints, smoothness, method, OPACITY_RESPONSE)
+}
+
+/// Dense grey stops for an 8-bit layer mask's Gradient tool colour ramp (#17547). Stop values are
+/// Rec.601 greys; Smooth uses [`MASK_LEVEL_POWER`], Perceptual and Linear use the opacity spaces
+/// with [`MASK_LEVEL_RESPONSE`]. Classic keeps the colour bake (callers leave it alone).
+pub fn bake_mask_levels(stops: Vec<(f32, f32)>, midpoints: &[f32], smoothness: f32, method: Method) -> Vec<(f32, f32)> {
+    match method {
+        Method::Smooth => {
+            bake_smooth_opacity_with(stops, midpoints, |o| o.powf(1.0 / MASK_LEVEL_POWER), |l| l.powf(MASK_LEVEL_POWER))
+        }
+        Method::Classic | Method::Perceptual | Method::Linear => {
+            bake_level_ramp(stops, midpoints, smoothness, method, MASK_LEVEL_RESPONSE)
+        }
+    }
+}
+
+fn bake_level_ramp(stops: Vec<(f32, f32)>, midpoints: &[f32], smoothness: f32, method: Method, response: f32) -> Vec<(f32, f32)> {
     let plain_mids = midpoints.iter().all(|m| (m - 0.5).abs() < 1e-3);
     let smoothness = if smoothness.is_finite() { smoothness.clamp(0.0, 1.0) } else { 0.0 };
     if stops.len() < 2 || (smoothness <= 0.0 && method == Method::Classic && plain_mids) {
@@ -336,7 +363,7 @@ pub fn bake_opacity(stops: Vec<(f32, f32)>, midpoints: &[f32], smoothness: f32, 
             Method::Perceptual => v.max(0.0).powi(3),
             Method::Classic | Method::Smooth => return v.clamp(0.0, 1.0),
         };
-        y.clamp(0.0, 1.0).powf(OPACITY_RESPONSE)
+        y.clamp(0.0, 1.0).powf(response)
     };
     let mut s = stops;
     s.sort_by(|a, b| a.0.total_cmp(&b.0));

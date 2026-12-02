@@ -196,15 +196,37 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 Some(split) => smooth_split_stops(split),
                 None => {
-                    let colors = stops.iter().map(|(t, c)| (*t, photocraft_color::Color::rgba(c[0], c[1], c[2], c[3]))).collect();
-                    let mids = vec![0.5; stops.len() - 1];
-                    photocraft_io::bake_gradient(colors, &mids, smoothness, m)
-                        .into_iter()
-                        .map(|(t, c)| {
-                            let rgb = c.to_rgb();
-                            (t, [rgb[0], rgb[1], rgb[2], c.alpha])
-                        })
-                        .collect()
+                    // An 8-bit layer mask bakes Rec.601 greys with the method's mask curve (#17547).
+                    // Classic and deeper masks keep the colour bake (RGB → luma on write).
+                    let mask_grey = crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Mask
+                        && m != photocraft_io::GradientMethod::Classic
+                        && s.active().is_some_and(|st| st.doc.depth == SampleType::U8);
+                    if mask_grey {
+                        let greys: Vec<(f32, f32)> =
+                            stops.iter().map(|(t, c)| (*t, photocraft_color::convert::rgb_to_gray([c[0], c[1], c[2]]))).collect();
+                        let mids = vec![0.5; greys.len().saturating_sub(1)];
+                        let baked = photocraft_io::gradient_bake::bake_mask_levels(greys, &mids, smoothness, m);
+                        let alpha_at = |t: f32| {
+                            stops.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).map_or(1.0, |(_, c)| c[3])
+                        };
+                        baked
+                            .into_iter()
+                            .map(|(t, g)| {
+                                let g = if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 };
+                                (t, [g, g, g, alpha_at(t)])
+                            })
+                            .collect()
+                    } else {
+                        let colors = stops.iter().map(|(t, c)| (*t, photocraft_color::Color::rgba(c[0], c[1], c[2], c[3]))).collect();
+                        let mids = vec![0.5; stops.len() - 1];
+                        photocraft_io::bake_gradient(colors, &mids, smoothness, m)
+                            .into_iter()
+                            .map(|(t, c)| {
+                                let rgb = c.to_rgb();
+                                (t, [rgb[0], rgb[1], rgb[2], c.alpha])
+                            })
+                            .collect()
+                    }
                 }
             }
         }
@@ -374,6 +396,10 @@ mod bucket_bitmap_tests;
 #[cfg(test)]
 #[path = "gradient_mask_smooth_transparency_tests.rs"]
 mod gradient_mask_smooth_transparency_tests;
+
+#[cfg(test)]
+#[path = "gradient_mask_method_levels_tests.rs"]
+mod gradient_mask_method_levels_tests;
 
 #[cfg(test)]
 mod bucket_behind_tests;
