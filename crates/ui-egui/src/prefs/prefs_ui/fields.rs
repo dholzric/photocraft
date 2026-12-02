@@ -17,7 +17,7 @@ pub(super) struct PrefPages {
     general: GeneralPage,
     interface: prefs::Interface,
     workspace: prefs::Workspace,
-    tools: prefs::Tools,
+    tools: ToolsPage,
     history_log: prefs::HistoryLog,
     file_handling: prefs::FileHandling,
     export: prefs::Export,
@@ -44,7 +44,83 @@ struct GeneralPage {
     reset_warning_dialogs: bool,
 }
 
+/// Preferences › Tools in the reference order: Options (left column, then right), Show Transformation Values, then
+/// PhotoCraft's own rows. `enable_gestures` edits `enhancedControls.touchGestures` through [`ENABLE_GESTURES_ROW`].
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct ToolsPage {
+    enable_gestures: bool,
+    use_shift_key_for_tool_switch: bool,
+    overscroll: bool,
+    enable_flick_panning: bool,
+    double_click_layer_mask_launches_select_and_mask: bool,
+    vary_round_brush_hardness_on_hud: bool,
+    tablet_input: prefs::TabletInput,
+    snap_vector_tools_and_transforms_to_pixel_grid: bool,
+    zoom_clicked_point_to_center: bool,
+    show_transformation_values: bool,
+    show_tooltips: bool,
+    show_highlight_on_rollover: bool,
+    right_click_with_painting_tools: prefs::RightClickPaint,
+    use_tablet_pressure: bool,
+    pressure_curve: Vec<[f32; 2]>,
+    bundle_nudges: bool,
+    nudge_bundle_pause_ms: u32,
+}
+
+impl Default for ToolsPage {
+    fn default() -> Self {
+        let tools = prefs::Tools::default();
+        Self {
+            enable_gestures: prefs::EnhancedControls::default().touch_gestures,
+            use_shift_key_for_tool_switch: tools.use_shift_key_for_tool_switch,
+            overscroll: tools.overscroll,
+            enable_flick_panning: tools.enable_flick_panning,
+            double_click_layer_mask_launches_select_and_mask: tools.double_click_layer_mask_launches_select_and_mask,
+            vary_round_brush_hardness_on_hud: tools.vary_round_brush_hardness_on_hud,
+            tablet_input: tools.tablet_input,
+            snap_vector_tools_and_transforms_to_pixel_grid: tools.snap_vector_tools_and_transforms_to_pixel_grid,
+            zoom_clicked_point_to_center: tools.zoom_clicked_point_to_center,
+            show_transformation_values: tools.show_transformation_values,
+            show_tooltips: tools.show_tooltips,
+            show_highlight_on_rollover: tools.show_highlight_on_rollover,
+            right_click_with_painting_tools: tools.right_click_with_painting_tools,
+            use_tablet_pressure: tools.use_tablet_pressure,
+            pressure_curve: tools.pressure_curve,
+            bundle_nudges: tools.bundle_nudges,
+            nudge_bundle_pause_ms: tools.nudge_bundle_pause_ms,
+        }
+    }
+}
+
+impl ToolsPage {
+    fn from_prefs(tools: &prefs::Tools, touch_gestures: bool) -> Self {
+        Self {
+            enable_gestures: touch_gestures,
+            use_shift_key_for_tool_switch: tools.use_shift_key_for_tool_switch,
+            overscroll: tools.overscroll,
+            enable_flick_panning: tools.enable_flick_panning,
+            double_click_layer_mask_launches_select_and_mask: tools.double_click_layer_mask_launches_select_and_mask,
+            vary_round_brush_hardness_on_hud: tools.vary_round_brush_hardness_on_hud,
+            tablet_input: tools.tablet_input,
+            snap_vector_tools_and_transforms_to_pixel_grid: tools.snap_vector_tools_and_transforms_to_pixel_grid,
+            zoom_clicked_point_to_center: tools.zoom_clicked_point_to_center,
+            show_transformation_values: tools.show_transformation_values,
+            show_tooltips: tools.show_tooltips,
+            show_highlight_on_rollover: tools.show_highlight_on_rollover,
+            right_click_with_painting_tools: tools.right_click_with_painting_tools,
+            use_tablet_pressure: tools.use_tablet_pressure,
+            pressure_curve: tools.pressure_curve.clone(),
+            bundle_nudges: tools.bundle_nudges,
+            nudge_bundle_pause_ms: tools.nudge_bundle_pause_ms,
+        }
+    }
+}
+
 pub(super) const RESET_WARNING_DIALOGS_ROW: &str = "general.resetWarningDialogs";
+/// Tools › Enable Gestures: the window key that writes [`TOUCH_GESTURES_KEY`].
+pub(super) const ENABLE_GESTURES_ROW: &str = "tools.enableGestures";
+const TOUCH_GESTURES_KEY: &str = "enhancedControls.touchGestures";
 
 impl PrefPages {
     /// The pages of `prefs`.
@@ -53,7 +129,7 @@ impl PrefPages {
             general: GeneralPage { settings: prefs.general.clone(), ..Default::default() },
             interface: prefs.interface.clone(),
             workspace: prefs.workspace.clone(),
-            tools: prefs.tools.clone(),
+            tools: ToolsPage::from_prefs(&prefs.tools, prefs.enhanced_controls.touch_gestures),
             history_log: prefs.history_log.clone(),
             file_handling: prefs.file_handling.clone(),
             export: prefs.export.clone(),
@@ -80,6 +156,8 @@ impl PrefPages {
             if key == RESET_WARNING_DIALOGS_ROW {
                 continue;
             }
+            // Enable Gestures on Tools is the same setting as Enhanced Controls › Touch Gestures.
+            let key = if key == ENABLE_GESTURES_ROW { TOUCH_GESTURES_KEY.to_string() } else { key };
             match value {
                 Some(value) => {
                     if let Ok(json) = serde_json::to_value(&value) {
@@ -118,6 +196,11 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
             }
             if section == "interface" {
                 tweak(&mut rules, &path, |r| r.group(interface_group(key)));
+            }
+            if section == "tools" {
+                if let Some(group) = tools_group(key) {
+                    tweak(&mut rules, &path, |r| r.group(group));
+                }
             }
             if path == "interface.language" {
                 let mut pairs: Vec<(String, String)> = vec![("auto".into(), "Auto".into())];
@@ -178,12 +261,15 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     if cfg!(target_arch = "wasm32") {
         tweak(&mut rules, "performance.lowLatencyDrawing", |r| r.hidden());
     }
-    // WinTab is a Windows-only opt-in, drawn with its note; the row labels itself.
+    // Use WinTab is a Windows-only checkbox over tools.tabletInput; the row labels itself.
     if cfg!(target_os = "windows") {
         tweak(&mut rules, "tools.tabletInput", |r| r.custom_rows());
     } else {
         tweak(&mut rules, "tools.tabletInput", |r| r.hidden());
     }
+    // Enable Gestures on Tools edits enhancedControls.touchGestures; hide the Enhanced Controls copy.
+    tweak(&mut rules, ENABLE_GESTURES_ROW, |r| r.label("Enable Gestures").group("Options"));
+    tweak(&mut rules, TOUCH_GESTURES_KEY, |r| r.hidden());
 
     // Rows the app draws itself (`PrefsCustom`).
     for path in ["performance.gpuAdapter", "tools.pressureCurve", "scratchDisks.disks", "fileHandling.recentFiles", "type.favoriteFonts"] {
@@ -228,6 +314,33 @@ fn interface_group(key: &str) -> &'static str {
     }
 }
 
+/// The Tools group of `key`: Options for the reference rows (left column, then right, then Show Transformation
+/// Values), and a second group for PhotoCraft's own rows below. Groups follow the first row's order, so
+/// [`ToolsPage`] lists Options keys first. Untitled rows would sort above Options, so PhotoCraft's own rows use an
+/// empty titled group (a framed box with no title) below Options.
+fn tools_group(key: &str) -> Option<&'static str> {
+    match key {
+        "enableGestures"
+        | "useShiftKeyForToolSwitch"
+        | "overscroll"
+        | "enableFlickPanning"
+        | "doubleClickLayerMaskLaunchesSelectAndMask"
+        | "varyRoundBrushHardnessOnHud"
+        | "tabletInput"
+        | "snapVectorToolsAndTransformsToPixelGrid"
+        | "zoomClickedPointToCenter"
+        | "showTransformationValues" => Some("Options"),
+        "showTooltips"
+        | "showHighlightOnRollover"
+        | "rightClickWithPaintingTools"
+        | "useTabletPressure"
+        | "pressureCurve"
+        | "bundleNudges"
+        | "nudgeBundlePauseMs" => Some(""),
+        _ => None,
+    }
+}
+
 /// Changes the rule of `key`, starting one when it has none.
 fn tweak(rules: &mut BTreeMap<String, SettingRule>, key: &str, change: impl FnOnce(SettingRule) -> SettingRule) {
     let rule = rules.remove(key).unwrap_or_else(|| SettingRule::new(key));
@@ -260,6 +373,22 @@ fn label_override(key: &str) -> Option<&'static str> {
         "openInCameraRaw" => "Open in RAW Develop",
         "openAsSmartObject" => "Open as Smart Object",
         "writeXmpSidecars" => "Sidecars",
+        // Preferences › Tools (#18997): reference Title Case labels.
+        "enableGestures" => "Enable Gestures",
+        "useShiftKeyForToolSwitch" => "Use Shift Key for Tool Switch",
+        "overscroll" => "Overscroll",
+        "enableFlickPanning" => "Enable Flick Panning",
+        "doubleClickLayerMaskLaunchesSelectAndMask" => "Double Click Layer Mask Launches Select and Mask Workspace",
+        "varyRoundBrushHardnessOnHud" => "Vary Round Brush Hardness based on HUD vertical movement",
+        "tabletInput" => "Use WinTab",
+        "snapVectorToolsAndTransformsToPixelGrid" => "Snap Vector Tools and Transforms to Pixel Grid",
+        "zoomClickedPointToCenter" => "Zoom Clicked Point to Center",
+        "showTransformationValues" => "Show Transformation Values",
+        "showTooltips" => "Show Tooltips",
+        "showHighlightOnRollover" => "Show Highlight on Rollover",
+        "rightClickWithPaintingTools" => "Right Click with Painting Tools",
+        "useTabletPressure" => "Use Tablet Pressure",
+        "pressureCurve" => "Pressure Curve",
         _ => return None,
     })
 }
@@ -345,3 +474,7 @@ mod language_label_tests {
 #[cfg(test)]
 #[path = "../raw_defaults_labels_tests.rs"]
 mod raw_defaults_labels_tests;
+
+#[cfg(test)]
+#[path = "tools_page_layout_tests.rs"]
+mod tools_page_layout_tests;

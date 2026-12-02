@@ -515,22 +515,18 @@ fn pressure_curve_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     }
 }
 
-/// The tablet input choice, with the WinTab note; Windows only.
+/// Use WinTab: off stores Windows Ink, on stores WinTab; Windows only. "Applies at next launch." comes from the rule.
 fn tablet_input_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     if !cfg!(target_os = "windows") {
         return;
     }
-    let current: String = draft.get("tools.tabletInput").unwrap_or_default();
-    if let Some(next) = choose(ui, tl!("Tablet Input"), "tablet-input", current, &choices_of("tools.tabletInput")) {
-        draft.set("tools.tabletInput", &next);
+    let current: String = draft.get("tools.tabletInput").unwrap_or_else(|| "windowsInk".into());
+    let mut on = current == "winTab";
+    let was = on;
+    Checkbox::new(Bind::bound(&mut on)).label(tl!("Use WinTab")).id_salt("use-wintab").show(ui);
+    if on != was {
+        draft.set("tools.tabletInput", &if on { "winTab" } else { "windowsInk" });
     }
-    help(
-        ui,
-        tl!(
-            "WinTab reads pressure, tilt, rotation and the eraser end from the tablet driver. Turn off Windows Ink in your tablet's software utility (for example Wacom Center) before using it."
-        ),
-    );
-    help(ui, tl!("Applies at next launch."));
 }
 
 #[cfg(test)]
