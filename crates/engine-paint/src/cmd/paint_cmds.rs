@@ -1,6 +1,6 @@
 //! Paint helpers: Paint Bucket and Gradient tool.
 
-use photocraft_algo::paint::{FillMode, GradientShape, bucket_fill_inks, bucket_fill_region_inks, paint_gradient};
+use photocraft_algo::paint::{FillMode, GradientShape, bucket_fill_inks, bucket_fill_region_inks, paint_gradient_in};
 use photocraft_color::{ColorMode, SampleType};
 use serde_json::{Value, json};
 
@@ -175,6 +175,12 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
     // where straight stops give 0.0625.
     let method_param = p.get("method");
     let method = method_param.and_then(Value::as_str).and_then(photocraft_io::GradientMethod::from_name);
+    let target_early = crate::channel_cmds::target_of(p);
+    // Grayscale / CMYK pixel layers bake the method in the document channels (#17542). Masks and
+    // transparency stops keep today's RGB bake.
+    let doc_channel_pixels = target_early == crate::channel_cmds::Target::Pixels
+        && s.active().is_some_and(|st| matches!(st.doc.mode, ColorMode::Grayscale | ColorMode::Cmyk));
+    let mut stops_are_doc_channels = false;
     let stops = match method {
         Some(m) if stops.len() >= 2 => {
             let smoothness = (f(p, "smoothness", 100.0) / 100.0).clamp(0.0, 1.0);
@@ -194,7 +200,14 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
                 {
                     smooth_split_stops_with(split, photocraft_io::gradient_bake::bake_smooth_mask_opacity)
                 }
+                // Transparency stops in Gray/CMYK keep today's RGB blend (#17542 not measured).
                 Some(split) => smooth_split_stops(split),
+                None if doc_channel_pixels => {
+                    let mode = s.active().map(|st| st.doc.mode).unwrap_or(ColorMode::Rgb);
+                    let (baked, native) = bake_doc_channel_stops(mode, &stops, m, smoothness);
+                    stops_are_doc_channels = native;
+                    baked
+                }
                 None => {
                     let colors = stops.iter().map(|(t, c)| (*t, photocraft_color::Color::rgba(c[0], c[1], c[2], c[3]))).collect();
                     let mids = vec![0.5; stops.len() - 1];
@@ -250,10 +263,98 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
             mode
         };
         let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
-        paint_gradient(surf, area, from, to, shape, &stops, reverse, opacity, mode, dither, sel.as_ref(), lock);
+        paint_gradient_in(surf, area, from, to, shape, &stops, reverse, opacity, mode, dither, sel.as_ref(), lock, stops_are_doc_channels);
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Bakes gradient colour stops in a Grayscale or CMYK document's channels (#17542).
+/// Returns `(stops, stops_are_doc_channels)`.
+fn bake_doc_channel_stops(
+    mode: ColorMode,
+    stops: &[(f32, [f32; 4])],
+    method: photocraft_io::GradientMethod,
+    smoothness: f32,
+) -> (Vec<(f32, [f32; 4])>, bool) {
+    let mids = vec![0.5; stops.len().saturating_sub(1)];
+    let alpha_at = |t: f32| stops.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).map_or(1.0, |(_, c)| c[3]);
+    match mode {
+        ColorMode::Grayscale => {
+            let greys: Vec<(f32, f32)> =
+                stops.iter().map(|(t, c)| (*t, photocraft_color::convert::rgb_to_gray([c[0], c[1], c[2]]))).collect();
+            let baked = bake_gray_levels(&greys, &mids, smoothness, method);
+            let out = baked
+                .into_iter()
+                .map(|(t, g)| {
+                    let g = if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 };
+                    (t, [g, g, g, alpha_at(t)])
+                })
+                .collect();
+            (out, false)
+        }
+        ColorMode::Cmyk => {
+            let inks: Vec<(f32, [f32; 4])> = stops
+                .iter()
+                .map(|(t, c)| (*t, photocraft_color::convert::rgb_to_cmyk([c[0], c[1], c[2]])))
+                .collect();
+            let mut channels: [Vec<(f32, f32)>; 4] = std::array::from_fn(|ch| inks.iter().map(|(t, ink)| (*t, ink[ch])).collect());
+            for ch in &mut channels {
+                *ch = bake_gray_levels(ch, &mids, smoothness, method);
+            }
+            // All four bakes share the same sample positions.
+            let out = channels[0]
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| {
+                    let cmyk = [
+                        channels[0][i].1.clamp(0.0, 1.0),
+                        channels[1][i].1.clamp(0.0, 1.0),
+                        channels[2][i].1.clamp(0.0, 1.0),
+                        channels[3][i].1.clamp(0.0, 1.0),
+                    ];
+                    (*t, cmyk)
+                })
+                .collect();
+            (out, true)
+        }
+        _ => (stops.to_vec(), false),
+    }
+}
+
+/// One-channel method bake for Gray/CMYK document ramps (#17542). Smooth uses the opacity
+/// response (`bake_smooth_opacity`); Perceptual uses the opacity spaces with γ = 1/2.2 so a
+/// black → white Gray ramp matches the measured ink %; Linear and Classic keep the colour bake
+/// on a neutral grey.
+fn bake_gray_levels(levels: &[(f32, f32)], mids: &[f32], smoothness: f32, method: photocraft_io::GradientMethod) -> Vec<(f32, f32)> {
+    use photocraft_io::GradientMethod;
+    match method {
+        GradientMethod::Smooth => photocraft_io::bake_gradient_smooth_opacity(levels.to_vec(), mids),
+        GradientMethod::Perceptual => {
+            // bake_opacity's Perceptual path uses response 0.65; Gray documents need 1/2.2 (#17542).
+            const OPACITY_RESPONSE: f32 = 0.65;
+            let baked = photocraft_io::gradient_bake::bake_opacity(levels.to_vec(), mids, smoothness, GradientMethod::Perceptual);
+            // o = y^0.65; want y^(1/2.2) = o^(1/(0.65·2.2)).
+            let remap = 1.0 / (OPACITY_RESPONSE * 2.2);
+            baked
+                .into_iter()
+                .map(|(t, o)| {
+                    let o = if o.is_finite() { o.clamp(0.0, 1.0) } else { 0.0 };
+                    (t, if o <= 0.0 { 0.0 } else { o.powf(remap) })
+                })
+                .collect()
+        }
+        GradientMethod::Linear | GradientMethod::Classic => {
+            let colors = levels.iter().map(|(t, g)| (*t, photocraft_color::Color::rgba(*g, *g, *g, 1.0))).collect();
+            photocraft_io::bake_gradient(colors, mids, smoothness, method)
+                .into_iter()
+                .map(|(t, c)| {
+                    let rgb = c.to_rgb();
+                    (t, photocraft_color::convert::rgb_to_gray(rgb))
+                })
+                .collect()
+        }
+    }
 }
 
 /// The History step `p` makes: a drag into a layer mask names the mask (#17519); every other

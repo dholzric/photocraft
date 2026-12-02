@@ -176,6 +176,10 @@ fn behind(d: [f32; 4], src: [f32; 4], k: f32) -> [f32; 4] {
 
 /// Gradient tool over `area` (the selection bounds or canvas), composited by `mode` (a blend
 /// mode, or Behind, #12011).
+///
+/// In Grayscale and CMYK documents with opaque colour stops, the ramp is interpolated in the
+/// document's own channels between the converted end colours (#17542). Transparency stops keep
+/// the RGB path. RGB and Lab are unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_gradient(
     s: &mut Surface,
@@ -191,6 +195,28 @@ pub fn paint_gradient(
     selection: Option<&Surface>,
     lock_transparency: bool,
 ) {
+    paint_gradient_in(s, area, from, to, shape, stops, reverse, opacity, mode, dither, selection, lock_transparency, false);
+}
+
+/// Like [`paint_gradient`]. When `stops_are_doc_channels` is set, Grayscale stops are `[g,g,g,a]`
+/// already in the gray channel and CMYK stops are `C,M,Y,K` (alpha 1), so a prior bake in document
+/// channels is not run through RGB again (#17542).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_gradient_in(
+    s: &mut Surface,
+    area: Rect,
+    from: (f32, f32),
+    to: (f32, f32),
+    shape: GradientShape,
+    stops: &[(f32, [f32; 4])],
+    reverse: bool,
+    opacity: f32,
+    mode: FillMode,
+    dither: bool,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    stops_are_doc_channels: bool,
+) {
     // 16-bit RGB and Grayscale get no dither noise: the reference's dither on and off give the
     // same smooth ramp there (#17544). Other 16-bit models (CMYK, Lab) weren't measured and keep
     // the noise, as do 8 and 32 bit.
@@ -202,6 +228,15 @@ pub fn paint_gradient(
         && fmt.mode == photocraft_color::ColorMode::Rgb
         && fmt.sample == photocraft_color::SampleType::U8
         && !dither;
+    // Opaque Classic/method ramps in Gray and CMYK blend in the document channels. Other blend
+    // modes and any transparency stop keep the RGB path (not measured for channel blend).
+    let doc_channel = matches!(fmt.mode, photocraft_color::ColorMode::Grayscale | photocraft_color::ColorMode::Cmyk)
+        && mode == FillMode::Blend(BlendMode::Normal)
+        && (stops_are_doc_channels || stops.iter().all(|(_, c)| c[3] >= 1.0 - 1e-5));
+    if doc_channel {
+        paint_gradient_doc_channels(s, area, from, to, shape, stops, reverse, opacity, dither, selection, lock_transparency, stops_are_doc_channels);
+        return;
+    }
     composite_area(
         s,
         area,
@@ -231,6 +266,133 @@ pub fn paint_gradient(
         None,
         None,
     );
+}
+
+/// Interpolates `stops` in the surface's Gray or CMYK channels and writes those values (#17542).
+#[allow(clippy::too_many_arguments)]
+fn paint_gradient_doc_channels(
+    s: &mut Surface,
+    area: Rect,
+    from: (f32, f32),
+    to: (f32, f32),
+    shape: GradientShape,
+    stops: &[(f32, [f32; 4])],
+    reverse: bool,
+    opacity: f32,
+    dither: bool,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    stops_are_doc_channels: bool,
+) {
+    let fmt = s.format();
+    let n_color = fmt.mode.color_channels();
+    let n = fmt.channels();
+    // Native colour stops: either already in document channels, or converted from RGB once.
+    let native: Vec<(f32, [f32; 4])> = stops
+        .iter()
+        .map(|(t, rgba)| {
+            let mut c = [0.0f32; 4];
+            if stops_are_doc_channels {
+                match fmt.mode {
+                    photocraft_color::ColorMode::Grayscale => c[0] = rgba[0],
+                    photocraft_color::ColorMode::Cmyk => c[..4].copy_from_slice(rgba),
+                    _ => {}
+                }
+            } else {
+                let mut enc = [0.0f32; 8];
+                from_rgba_into(&fmt, *rgba, &mut enc);
+                c[..n_color].copy_from_slice(&enc[..n_color]);
+            }
+            (*t, c)
+        })
+        .collect();
+    let sample_native = |t: f32| -> [f32; 4] {
+        let t = if reverse { 1.0 - t } else { t };
+        match native.as_slice() {
+            [] => [0.0; 4],
+            [s] => s.1,
+            _ => {
+                if t <= native[0].0 {
+                    return native[0].1;
+                }
+                for w in native.windows(2) {
+                    if t <= w[1].0 {
+                        let k = if w[1].0 > w[0].0 { (t - w[0].0) / (w[1].0 - w[0].0) } else { 0.0 };
+                        return std::array::from_fn(|i| w[0].1[i] + (w[1].1[i] - w[0].1[i]) * k);
+                    }
+                }
+                native[native.len() - 1].1
+            }
+        }
+    };
+    // Tile write like composite_area, but the source colour is already in document channels so a
+    // CMYK round-trip cannot reshape the ramp.
+    let tiles: Vec<Rect> = area.tiles().map(|tc| tc.rect().intersect(&area)).filter(|r| !r.is_empty()).collect();
+    let src: &Surface = s;
+    let work = |r: &Rect| -> Option<(Rect, Vec<f32>)> {
+        let w = r.width() as usize;
+        let mut any = false;
+        let mut region: Vec<f32> = Vec::new();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let k = opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0));
+                if k <= 0.0 {
+                    continue;
+                }
+                if !any {
+                    region = src.read_region(*r);
+                    any = true;
+                }
+                let i = ((y - r.y0) as usize * w + (x - r.x0) as usize) * n;
+                let px = &mut region[i..i + n];
+                let d = photocraft_raster::to_rgba(&fmt, px);
+                if lock_transparency && d[3] <= 0.0 {
+                    continue;
+                }
+                let t = tool_gradient_t(shape, from, to, x as f32 - 0.5, y as f32 - 0.5);
+                let mut ink = sample_native(t);
+                if dither {
+                    let noise = (photocraft_color::dither_noise(x, y) - 0.5) / 255.0;
+                    for ch in ink.iter_mut().take(n_color) {
+                        *ch = (*ch + noise).clamp(0.0, 1.0);
+                    }
+                }
+                // Normal over an empty or locked-transparency pixel: write the inks; coverage
+                // scales alpha. A partial cover blends each ink toward the backdrop's inks.
+                let da = d[3].clamp(0.0, 1.0);
+                let cover = k.clamp(0.0, 1.0);
+                let out_a = if lock_transparency { da } else { da + cover * (1.0 - da) };
+                if out_a <= 0.0 {
+                    continue;
+                }
+                let mut enc = [0.0f32; 8];
+                if cover >= 1.0 - 1e-6 {
+                    enc[..n_color].copy_from_slice(&ink[..n_color]);
+                } else {
+                    let mut back = [0.0f32; 8];
+                    from_rgba_into(&fmt, d, &mut back);
+                    for ch in 0..n_color {
+                        enc[ch] = back[ch] * (1.0 - cover) + ink[ch] * cover;
+                    }
+                }
+                if fmt.alpha {
+                    enc[n_color] = out_a;
+                }
+                px.copy_from_slice(&enc[..n]);
+            }
+        }
+        any.then_some((*r, region))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let done: Vec<(Rect, Vec<f32>)> = {
+        use rayon::prelude::*;
+        tiles.par_iter().filter_map(work).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let done: Vec<(Rect, Vec<f32>)> = tiles.iter().filter_map(work).collect();
+    for (r, region) in done {
+        s.write_region(r, &region);
+    }
 }
 
 fn composite_hard_mix_gradient(backdrop: [f32; 4], mut source: [f32; 4], coverage: f32, locked: bool) -> [f32; 4] {
@@ -400,6 +562,10 @@ fn rim_ring(region: &crate::selection::Region) -> Vec<bool> {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "gradient_doc_channel_blend_tests.rs"]
+mod gradient_doc_channel_blend_tests;
 
 #[cfg(test)]
 #[path = "gradient_dither_16bit_tests.rs"]
