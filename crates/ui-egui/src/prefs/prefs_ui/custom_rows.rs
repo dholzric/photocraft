@@ -5,11 +5,11 @@
 
 use craft::behavior::NumberCodec;
 use craft::theme::variant::Tone;
-use craft::theme::{ModeChoice, Size, ThemeId};
+use craft::theme::{ModeChoice, Rgba, Size, Srgba, ThemeId};
 use craft::theme_store::ui::AppearancePage;
 use craft::theme_store::{SelectionChange, SuiteView};
 use craft::ui::buttons::Button;
-use craft::ui::choice::Checkbox;
+use craft::ui::choice::{Checkbox, Swatch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
@@ -17,6 +17,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::patterns::preferences::PathSetting;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Env, system_appearance};
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::Section;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField, TextWords};
@@ -49,6 +50,28 @@ const RAW_SHARPEN_AMOUNT: &str = "rawDefaults.sharpenAmount";
 pub(super) const AGENTS_PAGE: &str = "integrations";
 /// The scratch disk entry that names the system's temporary folder rather than a path.
 const SYSTEM_TEMP: &str = "(system temp)";
+
+const GUIDE_COLOR: &str = "guidesGridAndSlices.guideColor";
+const SMART_GUIDE_COLOR: &str = "guidesGridAndSlices.smartGuideColor";
+const GRID_COLOR: &str = "guidesGridAndSlices.gridColor";
+const SLICE_COLOR: &str = "guidesGridAndSlices.sliceColor";
+const GUIDE_STYLE: &str = "guidesGridAndSlices.guideStyle";
+
+/// Sentinel id for Custom… in a guides/grid colour list; never stored (#18986).
+const CUSTOM_COLOR: &str = "custom";
+
+/// Named colours of Guides, Smart Guides and Grid, as drawn on the canvas (#18986).
+pub(super) const NAMED_GUIDE_COLORS: &[(&str, &str, [u8; 3])] = &[
+    ("lightBlue", "Light Blue", [0x4a, 0x84, 0xff]),
+    ("lightRed", "Light Red", [0xff, 0x4a, 0x4a]),
+    ("green", "Green", [0x4a, 0xff, 0x4a]),
+    ("mediumBlue", "Medium Blue", [0x4a, 0x4a, 0xff]),
+    ("yellow", "Yellow", [0xff, 0xff, 0x4a]),
+    ("magenta", "Magenta", [0xff, 0x4a, 0xff]),
+    ("cyan", "Cyan", [0x4a, 0xff, 0xff]),
+    ("lightGray", "Light Gray", [0xe6, 0xe6, 0xe6]),
+    ("black", "Black", [0x00, 0x00, 0x00]),
+];
 
 /// The custom rows of the Preferences window. They read a copy of what they need from the app, taken before each pass
 /// of the dialog host (`PrefsCustom::new`), because the dialog runs inside the host and has no app to read.
@@ -111,6 +134,11 @@ impl CustomSettings<PrefPages> for PrefsCustom {
             RAW_RESOLUTION => raw_resolution_row(ui, draft),
             RAW_SHARPEN_FOR => raw_sharpen_for_row(ui, draft),
             RAW_SHARPEN_AMOUNT => raw_sharpen_amount_row(ui, draft),
+            GUIDE_COLOR => guide_color_row(ui, draft, GUIDE_COLOR, tl!("Color"), true),
+            SMART_GUIDE_COLOR => guide_color_row(ui, draft, SMART_GUIDE_COLOR, tl!("Smart Guides"), true),
+            GRID_COLOR => guide_color_row(ui, draft, GRID_COLOR, tl!("Color"), true),
+            SLICE_COLOR => guide_color_row(ui, draft, SLICE_COLOR, tl!("Line Color"), false),
+            GUIDE_STYLE => guide_style_row(ui, draft),
             _ => {}
         }
         false
@@ -131,6 +159,90 @@ impl CustomSettings<PrefPages> for PrefsCustom {
 
 pub(super) fn reset_warning_dialogs_id() -> egui::Id {
     egui::Id::unique(RESET_WARNING_DIALOGS_ROW)
+}
+
+/// Where a Guides/Grid colour swatch leaves its colour request, like [`range_alert_id`]: the window opens the picker.
+pub(super) fn color_pick_id() -> egui::Id {
+    egui::Id::unique("photocraft.preferences.guides-color-pick")
+}
+
+/// `#rrggbb` for a named guide colour.
+fn named_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// The named colour whose RGB equals `hex`, when one does.
+pub(super) fn named_of(hex: &str) -> Option<&'static str> {
+    let rgb = prefs::parse_hex(hex)?;
+    NAMED_GUIDE_COLORS.iter().find(|(_, _, named)| *named == rgb).map(|(id, ..)| *id)
+}
+
+/// A stored guide style "dots" becomes Lines in the Preferences draft (#18986).
+pub(super) fn remap_guide_style_dots(draft: &mut SettingsDraft) {
+    let stored: String = draft.get(GUIDE_STYLE).unwrap_or_else(|| "lines".into());
+    if stored == "dots" {
+        draft.set(GUIDE_STYLE, &"lines");
+    }
+}
+
+/// Srgba of a stored `#rrggbb`, or black when it does not parse.
+fn color_srgba(hex: &str) -> Srgba {
+    match prefs::parse_hex(hex) {
+        Some([r, g, b]) => Srgba::from(Rgba::rgb(r, g, b)),
+        None => Srgba::from(Rgba::rgb(0, 0, 0)),
+    }
+}
+
+/// Guides/Grid colour dropdown with optional Custom… and swatch, or Slices' nine colours alone (#18986).
+fn guide_color_row(ui: &mut egui::Ui, draft: &mut SettingsDraft, key: &str, label: &str, allow_custom: bool) {
+    let stored: String = draft.get(key).unwrap_or_default();
+    let named = named_of(&stored);
+    // Slices has no Custom…: an unknown stored colour falls back to the first named entry for the list.
+    let current = if allow_custom { named.unwrap_or(CUSTOM_COLOR) } else { named.unwrap_or("lightBlue") };
+    let mut entries: Vec<Entry<&str>> = Vec::new();
+    if allow_custom {
+        // Custom… has no icon; a custom colour still shows as Custom… (#18986).
+        entries.push(Entry::new(CUSTOM_COLOR, tl!("Custom…")));
+        entries.push(Entry::separator());
+    }
+    for (id, name, rgb) in NAMED_GUIDE_COLORS {
+        entries.push(Entry::new(*id, tl!(*name).to_string()).swatch(Srgba::from(Rgba::rgb(rgb[0], rgb[1], rgb[2]))));
+    }
+    let mut ask = false;
+    Field::new(label.to_string()).id_salt(key).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            match Select::new(label.to_string(), Bind::given(current), &entries).id_salt(key).show(ui).value().copied() {
+                Some(CUSTOM_COLOR) if allow_custom => ask = true,
+                Some(id) => {
+                    if let Some((_, _, rgb)) = NAMED_GUIDE_COLORS.iter().find(|(named, ..)| *named == id) {
+                        draft.set(key, &named_hex(*rgb));
+                    }
+                }
+                None => {}
+            }
+            if allow_custom {
+                let color = color_srgba(&stored);
+                if Swatch::new(label.to_string(), color).id_salt(format!("{key}.swatch")).show(ui).clicked {
+                    ask = true;
+                }
+            }
+        });
+    });
+    if ask {
+        // Wrapped in Option so `remove_temp` has a Default (ColorRequest has none).
+        let request = ColorRequest::new(key, color_srgba(&stored)).title(tl!("Color Picker"));
+        ui.data_mut(|data| data.insert_temp(color_pick_id(), Some(request)));
+    }
+}
+
+/// Guide style: Lines and Dashed Lines; a stored "dots" becomes Lines (#18986).
+fn guide_style_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    remap_guide_style_dots(draft);
+    let current: String = draft.get(GUIDE_STYLE).unwrap_or_else(|| "lines".into());
+    let options = [("lines".into(), tl!("Lines").to_string()), ("dashedLines".into(), tl!("Dashed Lines").to_string())];
+    if let Some(next) = choose(ui, tl!("Style"), "guide-style", current, &options) {
+        draft.set(GUIDE_STYLE, &next);
+    }
 }
 
 /// The GPU memory budget lines of Performance › Graphics.

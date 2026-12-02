@@ -90,7 +90,10 @@ pub fn choices(path: &str) -> Option<&'static [&'static str]> {
         "unitsAndRulers.rulers" | "guidesGridAndSlices.gridUnit" => Unit::NAMES,
         "unitsAndRulers.typeUnits" => TypeUnit::NAMES,
         "unitsAndRulers.pointSize" => PointSize::NAMES,
-        "guidesGridAndSlices.guideStyle" | "guidesGridAndSlices.gridStyle" => LineStyle::NAMES,
+        // Guides offer Lines and Dashed Lines only; a stored "dots" is refused by prefs.set and the
+        // Preferences row remaps it to Lines. The grid keeps Dots (#18986).
+        "guidesGridAndSlices.guideStyle" => &["lines", "dashedLines"],
+        "guidesGridAndSlices.gridStyle" => LineStyle::NAMES,
         "type.textEngine" => TextEngine::NAMES,
         "type.fontPreview" => FontPreview::NAMES,
         "rawDefaults.colorSpace" => RawColorSpace::NAMES,

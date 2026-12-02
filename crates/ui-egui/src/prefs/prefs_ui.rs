@@ -79,6 +79,8 @@ pub(crate) use startup::{on_recovery_event, remember_rulers};
 #[cfg(test)]
 mod agents_tests;
 #[cfg(test)]
+mod guides_grid_page_layout_tests;
+#[cfg(test)]
 mod recovery_tests;
 
 #[cfg(test)]

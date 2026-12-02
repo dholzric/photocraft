@@ -119,6 +119,9 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
             if section == "interface" {
                 tweak(&mut rules, &path, |r| r.group(interface_group(key)));
             }
+            if section == "guidesGridAndSlices" {
+                tweak(&mut rules, &path, |r| r.group(guides_grid_group(key)));
+            }
             if path == "interface.language" {
                 let mut pairs: Vec<(String, String)> = vec![("auto".into(), "Auto".into())];
                 pairs.extend(crate::i18n::Lang::for_picker().into_iter().map(|l| (l.code().to_string(), language_label(ctx, l.name(), l.code()))));
@@ -189,6 +192,12 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     for path in ["performance.gpuAdapter", "tools.pressureCurve", "scratchDisks.disks", "fileHandling.recentFiles", "type.favoriteFonts"] {
         tweak(&mut rules, path, |r| r.custom());
     }
+    // Guides, Grid & Slices colour rows: named-colour dropdowns (and a style select for guides) (#18986).
+    for path in ["guidesGridAndSlices.guideColor", "guidesGridAndSlices.smartGuideColor", "guidesGridAndSlices.gridColor", "guidesGridAndSlices.sliceColor"] {
+        tweak(&mut rules, path, |r| r.custom_rows());
+    }
+    // Guide style omits Dots; a stored "dots" is shown and written as Lines.
+    tweak(&mut rules, "guidesGridAndSlices.guideStyle", |r| r.custom_rows());
     // RAW Defaults › Resolution drops a typed comma and alerts when it clamps (#18027), which the window's own
     // whole-number row does not.
     tweak(&mut rules, "rawDefaults.resolution", |r| r.custom());
@@ -228,6 +237,17 @@ fn interface_group(key: &str) -> &'static str {
     }
 }
 
+/// The Guides, Grid & Slices group of `key`: Guides (colour, style and smart guides), Grid and Slices, as in the
+/// reference application (#18986). Hover layer bounds, Path and Controls come with their own items.
+fn guides_grid_group(key: &str) -> &'static str {
+    match key {
+        "guideColor" | "guideStyle" | "smartGuideColor" => "Guides",
+        "gridColor" | "gridStyle" | "gridlineEvery" | "gridUnit" | "subdivisions" => "Grid",
+        "sliceColor" | "showSliceNumbers" => "Slices",
+        _ => "Guides",
+    }
+}
+
 /// Changes the rule of `key`, starting one when it has none.
 fn tweak(rules: &mut BTreeMap<String, SettingRule>, key: &str, change: impl FnOnce(SettingRule) -> SettingRule) {
     let rule = rules.remove(key).unwrap_or_else(|| SettingRule::new(key));
@@ -260,6 +280,13 @@ fn label_override(key: &str) -> Option<&'static str> {
         "openInCameraRaw" => "Open in RAW Develop",
         "openAsSmartObject" => "Open as Smart Object",
         "writeXmpSidecars" => "Sidecars",
+        "gridlineEvery" => "Gridline Every",
+        "subdivisions" => "Subdivisions",
+        "showSliceNumbers" => "Show Slice Numbers",
+        "guideColor" | "gridColor" => "Color",
+        "smartGuideColor" => "Smart Guides",
+        "sliceColor" => "Line Color",
+        "guideStyle" | "gridStyle" => "Style",
         _ => return None,
     })
 }
@@ -269,6 +296,7 @@ pub(super) fn choice_label(v: &str) -> String {
     match v {
         "windowsInk" => "Windows Ink (default)".into(),
         "winTab" => "WinTab".into(),
+        "dashedLines" => "Dashed Lines".into(),
         "exr" => "EXR".into(),
         "cm" => "Centimeters".into(),
         "mm" => "Millimeters".into(),

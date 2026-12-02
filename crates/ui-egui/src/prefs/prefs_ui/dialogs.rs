@@ -200,6 +200,9 @@ impl StackDialog for PrefsDialog {
         if let Some(request) = out.pick_color {
             self.pick = Some(request);
         }
+        if let Some(request) = ui.data_mut(|data| data.remove_temp::<Option<ColorRequest>>(super::custom_rows::color_pick_id())).flatten() {
+            self.pick = Some(request);
+        }
         if let Some(message) = ui.data_mut(|data| data.remove_temp::<String>(super::custom_rows::range_alert_id())) {
             self.range_alert = Some(message);
         }
