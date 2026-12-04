@@ -1,3 +1,4 @@
+use craft::behavior::dock::Arrangement;
 use craft::ui::shell::ScreenMode;
 use photocraft_engine::artboard_cmds::SHOW_NAMES_COMMAND;
 use photocraft_engine::prefs::FontPreview;
@@ -108,10 +109,18 @@ pub(super) fn is_enabled_with_engine(app: &PhotocraftApp, id: &str, engine_enabl
         "view.rotateView" | "view.actualSize" => doc,
         i if i.starts_with("window.arrange.") => arrange_command(&i["window.arrange.".len()..]).is_some_and(|command| {
             let windows = &app.ui.document_windows;
+            let arrangement = command.arrangement();
             // Every docked tab and every floating window's tab is a document window, a second window of a
-            // document included: 4-up and 6-up count these (#19909).
-            let views = windows.docked.iter().chain(windows.floating.iter().map(|(group, _)| group)).map(|group| group.documents.len()).sum();
-            command.arrangement().enabled_with_windows(app.session.documents().len(), views, windows.docked.len(), windows.floating.len())
+            // document included: 4-up needs four of them and 6-up six (#19909). The framework's
+            // `Arrangement::enabled` counts documents, so those two entries are read here.
+            let views: usize = windows.docked.iter().chain(windows.floating.iter().map(|(group, _)| group)).map(|group| group.documents.len()).sum();
+            if arrangement == Arrangement::FourUp {
+                views >= 4
+            } else if arrangement == Arrangement::SixUp {
+                views >= 6
+            } else {
+                arrangement.enabled(app.session.documents().len(), windows.docked.len(), windows.floating.len())
+            }
         }),
         // Embedded placement reads the picker's bytes on every platform. Linked placement keeps
         // the engine's native filesystem guard because its source must remain reachable.
