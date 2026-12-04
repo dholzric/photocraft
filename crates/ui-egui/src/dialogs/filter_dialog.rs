@@ -389,8 +389,7 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             }
             // Never retain document ids, free-form paths or raw JSON in the remembered values.
             // Find and Replace Text keeps Find / Change To across openings (#18271).
-            let remember_find_replace =
-                command == "edit.findAndReplaceText" && matches!(p.key.as_str(), "find" | "replace");
+            let remember_find_replace = command == "edit.findAndReplaceText" && matches!(p.key.as_str(), "find" | "replace");
             if matches!(p.kind, ParamKind::Text { .. }) && !remember_find_replace {
                 p = p.not_remembered();
             }
