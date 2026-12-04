@@ -1644,7 +1644,9 @@ fn tool_colors_first_saves_keep_other_instances_separate_edits() {
 fn tool_colors_preserve_finite_hdr_components() {
     let (mut app, store) = app_with_store();
     let fg = [1.5, -0.1, 0.6, 1.0];
-    app.run("tools.setColors", json!({"foreground": fg})).unwrap();
+    // `tools.setColors` clamps an array to 0..1 (#19691), so the value is seeded as a session that already holds it
+    // (an older preference file, or a colour another window stored): save and restore must still keep it.
+    app.session.tools.foreground = fg;
     crate::tool_memory::save_on_exit(&mut app).unwrap();
     let restored = app_on(&store);
     assert_eq!(restored.session.tools.foreground, fg);
